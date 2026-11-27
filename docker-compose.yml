@@ -1,0 +1,244 @@
+# =============================================================================
+#  Architecture Big Data & IA Générative pour la Détection de Fraude
+#  École Hexagone - Bloc 1 - Big Data et IA avec Spark et Hadoop
+# =============================================================================
+#  Cluster complet : Kafka -> Spark Streaming -> HDFS -> Spark MLlib -> MongoDB
+#
+#  NOTE APPLE SILICON (M1/M2/M3/M4) :
+#  Les images bde2020/hadoop-* ne sont publiées qu'en amd64. La directive
+#  `platform: linux/amd64` force l'émulation Rosetta/QEMU. C'est plus lent mais
+#  fonctionnel. Sur un hôte Intel/AMD, ces lignes sont simplement ignorées.
+#  Pensez à allouer au moins 8 Go de RAM à Docker Desktop (Settings > Resources).
+# =============================================================================
+
+name: fraud-bigdata
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # INGESTION : Apache Kafka (Zookeeper + Broker)
+  # ---------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [fraudnet]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      # 29092 est le listener exposé à l'hôte (scripts lancés hors Docker)
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Deux listeners : INTERNAL pour les conteneurs, EXTERNAL pour l'hôte
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks: [fraudnet]
+
+  # Interface web pour inspecter les topics (confort de démo, non exigé)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8085:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: fraud-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    networks: [fraudnet]
+
+  # ---------------------------------------------------------------------------
+  # DATA LAKE : HDFS (Namenode + Datanode)
+  # ---------------------------------------------------------------------------
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    platform: linux/amd64
+    container_name: namenode
+    restart: unless-stopped
+    ports:
+      - "9870:9870"   # Interface web HDFS
+      - "8020:8020"   # RPC (fs.defaultFS)
+    volumes:
+      - hdfs_namenode:/hadoop/dfs/name
+    environment:
+      CLUSTER_NAME: fraud-datalake
+    env_file:
+      - ./hadoop/hadoop.env
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9870 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    networks: [fraudnet]
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    platform: linux/amd64
+    container_name: datanode
+    restart: unless-stopped
+    depends_on:
+      namenode:
+        condition: service_healthy
+    ports:
+      - "9864:9864"
+    volumes:
+      - hdfs_datanode:/hadoop/dfs/data
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870"
+    env_file:
+      - ./hadoop/hadoop.env
+    networks: [fraudnet]
+
+  # ---------------------------------------------------------------------------
+  # TRAITEMENT : Apache Spark (Master + Worker)
+  # ---------------------------------------------------------------------------
+  spark-master:
+    image: bitnami/spark:3.5.1
+    container_name: spark-master
+    environment:
+      SPARK_MODE: master
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+      HADOOP_CONF_DIR: /opt/hadoop/conf
+    ports:
+      - "8080:8080"   # Spark Master UI
+      - "7077:7077"   # Spark Master RPC
+      - "4040:4040"   # Spark Application UI (driver)
+    volumes:
+      - ./spark:/opt/jobs                 # les scripts .py du projet
+      - ./hadoop/conf:/opt/hadoop/conf    # core-site.xml pour joindre HDFS
+      - ./data:/opt/data                  # dataset PaySim monté en lecture
+      - ./models:/opt/models              # modèles MLlib sauvegardés
+      - ./gephi_export:/opt/gephi_export  # exports CSV pour Gephi
+      - spark_ivy:/opt/bitnami/spark/.ivy2 # cache des dépendances Maven
+    networks: [fraudnet]
+
+  spark-worker:
+    image: bitnami/spark:3.5.1
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 4G
+      SPARK_WORKER_CORES: 2
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+      HADOOP_CONF_DIR: /opt/hadoop/conf
+    ports:
+      - "8081:8081"   # Spark Worker UI
+    volumes:
+      - ./spark:/opt/jobs
+      - ./hadoop/conf:/opt/hadoop/conf
+      - ./data:/opt/data
+      - ./models:/opt/models
+      - ./gephi_export:/opt/gephi_export
+      - spark_ivy:/opt/bitnami/spark/.ivy2
+    networks: [fraudnet]
+
+  # ---------------------------------------------------------------------------
+  # DATA LAB (NoSQL) : MongoDB
+  # ---------------------------------------------------------------------------
+  mongodb:
+    image: mongo:7.0
+    container_name: mongodb
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-fraudadmin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-changeme}
+      MONGO_INITDB_DATABASE: fraud_datalab
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks: [fraudnet]
+
+  # Interface web MongoDB (confort de démo)
+  mongo-express:
+    image: mongo-express:1.0.2
+    container_name: mongo-express
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "8086:8081"
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_USER:-fraudadmin}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_PASSWORD:-changeme}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_USER:-fraudadmin}:${MONGO_PASSWORD:-changeme}@mongodb:27017/
+      ME_CONFIG_BASICAUTH: "false"
+    networks: [fraudnet]
+
+  # ---------------------------------------------------------------------------
+  # PRODUCTEUR : simulateur de flux transactionnel
+  # ---------------------------------------------------------------------------
+  producer:
+    build:
+      context: ./producer
+    container_name: producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-transactions}
+      # "paysim" rejoue le CSV Kaggle, "synthetic" génère à la volée
+      PRODUCER_MODE: ${PRODUCER_MODE:-synthetic}
+      PAYSIM_CSV: /opt/data/PS_20174392719_1491204439457_log.csv
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-50}
+      FRAUD_RATE: ${FRAUD_RATE:-0.012}
+    volumes:
+      - ./data:/opt/data
+    restart: unless-stopped
+    networks: [fraudnet]
+
+volumes:
+  hdfs_namenode:
+  hdfs_datanode:
+  mongo_data:
+  spark_ivy:
+
+networks:
+  fraudnet:
+    driver: bridge
